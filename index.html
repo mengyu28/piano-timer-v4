@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8"> <!-- 确保文件类型被识别 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 练琴时长监督器</title>
+    <!-- 引入 Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- 引入 Inter 字体 -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <!-- 引入 TensorFlow.js 和 MoveNet 模型 -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.2.0/dist/tf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection@2.1.0/dist/pose-detection.js"></script>
+    <!-- 引入 Firebase 核心、认证和 Firestore -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, getDoc, onSnapshot, collection, query, orderBy, addDoc, updateDoc, Timestamp, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // =================================================================
+        // **!!! 部署版本配置：已集成你的 Firebase 公开密钥 !!!**
+        // =================================================================
+        const firebaseConfig = {
+            apiKey: "AIzaSyACCockPVnlEbtd9pKYHipMaQjjQ9_RbfY",
+            authDomain: "piano-partener.firebaseapp.com",
+            projectId: "piano-partener",
+        };
+
+        const appId = 'public-piano-timer'; // Public Application ID
+        const initialAuthToken = null; // Not used in public deployment
+        // =================================================================
+
+        let userId = null;
+        let isAuthReady = false;
+        
+        // Expose necessary Firebase modules globally (or via window properties)
+        window.firebaseApp = initializeApp(firebaseConfig);
+        window.db = getFirestore(window.firebaseApp);
+        window.auth = getAuth(window.firebaseApp);
+        
+        // Enable debug logging for Firestore
+        setLogLevel('Debug');
+
+        const initializeFirebaseAndAuth = async () => {
+            try {
+                // In the deployed version, we use anonymous sign-in
+                if (initialAuthToken) {
+                    await signInWithCustomToken(window.auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(window.auth);
+                }
+            } catch (error) {
+                console.error("Firebase authentication failed:", error);
+                
+                // Enhanced error handling to guide the user on necessary external configuration
+                if (error.code === 'auth/configuration-not-found') {
+                    showMessage(
+                        "🚨 认证配置错误",
+                        "Firebase 认证服务未启用或配置错误。请前往 Firebase Console -> Authentication -> Sign-in method，启用 'Anonymous' 登录方式。"
+                    );
+                } else {
+                    showMessage("登录失败", error.message || "无法完成用户登录。");
+                }
+            }
+
+            onAuthStateChanged(window.auth, (user) => {
+                if (user) {
+                    userId = user.uid;
+                    isAuthReady = true;
+                    console.log("Firebase Auth Ready. User ID:", userId);
+                    if (window.onAuthReady) {
+                        window.onAuthReady(userId);
+                    }
+                } else {
+                    console.log("User signed out.");
+                    isAuthReady = true;
+                }
+            });
+        };
+        
+        // Firestore References (Correct path structure for public use)
+        window.getGoalDocRef = () => doc(window.db, `artifacts/${appId}/users/${userId}/goals/current`); // Document (6 segments)
+        window.getSessionsCollectionRef = () => collection(window.db, `artifacts/${appId}/users/${userId}/sessions`); // Collection (5 segments)
+        
+        window.setDoc = setDoc;
+        window.onSnapshot = onSnapshot;
+        window.addDoc = addDoc;
+        window.Timestamp = Timestamp;
+        window.query = query;
+        window.orderBy = orderBy;
+        window.updateDoc = updateDoc;
+
+        // FIX: Directly call the function now that it's defined within the module scope
+        initializeFirebaseAndAuth(); 
+    </script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7fafc; /* Light gray background */
+        }
+        .monitor-container {
+            position: relative;
+            width: 100%;
+            max-width: 600px;
+            margin: 0 auto;
+        }
+        #video, #canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            border-radius: 0.75rem;
+        }
+        #canvas {
+            pointer-events: none; /* Allows clicks to pass through to elements underneath */
+        }
+        .shadow-glow {
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06), 0 0 20px rgba(79, 70, 229, 0.5);
+        }
+    </style>
+</head>
+<body class="p-4 md:p-8">
+    <div id="app-container" class="max-w-7xl mx-auto bg-white p-6 md:p-10 rounded-xl shadow-2xl">
+        <header class="text-center mb-10">
+            <h1 class="text-3xl md:text-4xl font-extrabold text-indigo-700">🎹 AI 练琴监督器</h1>
+            <p class="text-gray-500 mt-2">基于实时人体检测的时长记录与目标管理</p>
+            <p id="user-id-display" class="text-xs text-gray-400 mt-2">用户 ID: 加载中...</p>
+        </header>
+
+        <!-- 目标设置和状态区域 -->
+        <div class="grid grid-cols-1 lg:col-cols-3 gap-6 mb-10">
+            <!-- 目标设置卡片 -->
+            <div class="bg-indigo-50 p-6 rounded-xl shadow-lg lg:col-span-1">
+                <h2 class="text-xl font-bold text-indigo-600 mb-4">设定每日目标 (分钟)</h2>
+                <div class="flex space-x-2">
+                    <input type="number" id="dailyGoalInput" value="60" min="1" class="flex-grow p-2 border border-indigo-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500">
+                    <button id="setGoalBtn" class="bg-indigo-600 text-white px-4 py-2 rounded-lg font-semibold hover:bg-indigo-700 transition duration-150">设置</button>
+                </div>
+                <p class="mt-4 text-sm text-indigo-700">当前目标: <span id="currentGoalDisplay" class="font-bold">加载中...</span> 分钟</p>
+                <div class="w-full bg-gray-200 rounded-full h-2.5 mt-2">
+                    <div id="goalProgress" class="bg-indigo-600 h-2.5 rounded-full transition-all duration-500" style="width: 0%"></div>
+                </div>
+            </div>
+
+            <!-- 实时计时卡片 -->
+            <div class="bg-white p-6 rounded-xl shadow-lg border-2 border-indigo-200 lg:col-span-2">
+                <h2 class="text-2xl font-bold text-gray-800 mb-4 flex items-center">
+                    <span id="detection-status-dot" class="inline-block w-3 h-3 rounded-full mr-2 bg-red-500 animate-pulse"></span>
+                    实时练习计时
+                </h2>
+                <p class="text-gray-600 mb-2">状态: <span id="detection-status" class="font-semibold text-red-600">模型加载中/未开始</span></p>
+                <div class="flex items-end justify-between">
+                    <p class="text-5xl font-extrabold text-indigo-800" id="sessionTimer">00:00:00</p>
+                    <div class="space-x-4">
+                        <button id="startStopBtn" class="bg-green-500 text-white px-6 py-3 rounded-full font-bold hover:bg-green-600 shadow-md hover:shadow-lg transition duration-150 transform hover:scale-105" disabled>
+                            开始监控
+                        </button>
+                        <button id="resetSessionBtn" class="bg-gray-300 text-gray-700 px-6 py-3 rounded-full font-bold hover:bg-gray-400 transition duration-150" disabled>
+                            重置
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 视频监控和日志区域 -->
+        <div class="grid grid-cols-1 lg:col-span-3 gap-6">
+            <!-- 视频监控区域 -->
+            <div class="lg:col-span-2">
+                <h2 class="text-xl font-bold text-gray-800 mb-4">摄像头监控</h2>
+                <div id="monitor-wrapper" class="monitor-container overflow-hidden rounded-xl shadow-glow">
+                    <!-- 比例占位符，保持 4:3 或 16:9 比例 -->
+                    <div style="padding-top: 75%; position: relative;"></div>
+                    <video id="video" playsinline muted autoplay crossorigin="anonymous"></video> <!-- FIX: 解决跨域问题 -->
+                    <canvas id="canvas"></canvas>
+                    <div id="model-status" class="absolute top-0 left-0 bg-black bg-opacity-70 text-white text-sm p-2 rounded-tl-xl">等待模型加载...</div>
+                </div>
+            </div>
+
+            <!-- 练习日志区域 -->
+            <div class="lg:col-span-1 mt-6 lg:mt-0">
+                <h2 class="text-xl font-bold text-gray-800 mb-4">练习日志</h2>
+                <div id="sessionLog" class="bg-gray-50 p-4 rounded-xl h-96 overflow-y-auto shadow-inner">
+                    <p class="text-gray-500">加载练习记录...</p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 模态框 for non-alert messages -->
+    <div id="message-modal" class="fixed inset-0 bg-gray-900 bg-opacity-75 hidden items-center justify-center p-4 z-50">
+        <div class="bg-white p-6 rounded-lg shadow-xl max-w-sm w-full">
+            <h3 id="modal-title" class="text-xl font-bold mb-4 text-indigo-600">提示</h3>
+            <p id="modal-message" class="text-gray-700 mb-6">内容</p>
+            <button id="close-modal-btn" class="w-full bg-indigo-600 text-white py-2 rounded-lg font-semibold hover:bg-indigo-700 transition duration-150">确定</button>
+        </div>
+    </div>
+
+
+    <script type="module">
+        // Import modules are available in the window scope due to the initial script block
+        const { getGoalDocRef, getSessionsCollectionRef, setDoc, onSnapshot, addDoc, Timestamp, query, orderBy, updateDoc } = window;
+        let userId;
+
+        // --- App State Variables ---
+        let detector = null;
+        let video = document.getElementById('video');
+        let canvas = document.getElementById('canvas');
+        let ctx = canvas.getContext('2d');
+        let stream = null;
+        let isDetecting = false;
+        let isSessionRunning = false;
+        let isPersonVisible = false; // NEW: 跟踪人物是否在当前帧可见
+        let timerInterval = null;
+        let currentSessionDuration = 0; // seconds
+        let dailyGoalMinutes = 60;
+        let totalPracticeTodaySeconds = 0; // seconds
+
+        // --- DOM Elements ---
+        const startStopBtn = document.getElementById('startStopBtn');
+        const resetSessionBtn = document.getElementById('resetSessionBtn');
+        const setGoalBtn = document.getElementById('setGoalBtn');
+        const dailyGoalInput = document.getElementById('dailyGoalInput');
+        const currentGoalDisplay = document.getElementById('currentGoalDisplay');
+        const goalProgress = document.getElementById('goalProgress');
+        const sessionTimerDisplay = document.getElementById('sessionTimer');
+        const detectionStatusDot = document.getElementById('detection-status-dot');
+        const detectionStatusText = document.getElementById('detection-status');
+        const modelStatus = document.getElementById('model-status');
+        const sessionLog = document.getElementById('sessionLog');
+
+        // --- Helper Functions ---
+
+        /** Shows a custom modal message instead of using alert() */
+        function showMessage(title, message) {
+            document.getElementById('modal-title').textContent = title;
+            document.getElementById('modal-message').textContent = message;
+            document.getElementById('message-modal').classList.remove('hidden', 'opacity-0');
+            document.getElementById('message-modal').classList.add('flex', 'opacity-100');
+        }
+
+        document.getElementById('close-modal-btn').addEventListener('click', () => {
+            document.getElementById('message-modal').classList.remove('flex', 'opacity-100');
+            document.getElementById('message-modal').classList.add('hidden', 'opacity-0');
+        });
+
+        /** Formats seconds into HH:MM:SS string */
+        function formatTime(totalSeconds) {
+            const h = String(Math.floor(totalSeconds / 3600)).padStart(2, '0');
+            const m = String(Math.floor((totalSeconds % 3600) / 60)).padStart(2, '0');
+            const s = String(totalSeconds % 60).padStart(2, '0');
+            return `${h}:${m}:${s}`;
+        }
+
+        /** Updates the goal progress bar */
+        function updateGoalProgressUI() {
+            const goalSeconds = dailyGoalMinutes * 60;
+            let progress = (totalPracticeTodaySeconds / goalSeconds) * 100;
+            progress = Math.min(100, Math.max(0, progress)); // Cap between 0 and 100
+
+            goalProgress.style.width = `${progress}%`;
+            goalProgress.textContent = progress >= 99.9 ? '目标达成!' : '';
+            goalProgress.parentElement.title = `已完成 ${formatTime(totalPracticeTodaySeconds)} / ${dailyGoalMinutes} 分钟目标`;
+
+            if (progress >= 100) {
+                goalProgress.classList.add('bg-green-600');
+                goalProgress.classList.remove('bg-indigo-600');
+            } else {
+                goalProgress.classList.add('bg-indigo-600');
+                goalProgress.classList.remove('bg-green-600');
+            }
+        }
+
+        // --- Data Fetching and Persistence (Firestore) ---
+
+        /** Loads and listens for the daily goal */
+        function setupGoalListener() {
+            if (!userId) return;
+
+            onSnapshot(getGoalDocRef(), (docSnapshot) => {
+                if (docSnapshot.exists()) {
+                    const data = docSnapshot.data();
+                    dailyGoalMinutes = data.dailyGoalMinutes || 60;
+                    currentGoalDisplay.textContent = dailyGoalMinutes;
+                    dailyGoalInput.value = dailyGoalMinutes;
+                } else {
+                    // Set default goal if document doesn't exist
+                    setDoc(getGoalDocRef(), { dailyGoalMinutes: 60 });
+                }
+                updateGoalProgressUI();
+            }, (error) => {
+                console.error("Error setting up goal listener:", error);
+            });
+        }
+
+        /** Saves the updated daily goal */
+        async function saveGoal() {
+            if (!userId) {
+                showMessage("错误", "用户认证未完成，无法保存目标。");
+                return;
+            }
+            const minutes = parseInt(dailyGoalInput.value, 10);
+            if (isNaN(minutes) || minutes <= 0) {
+                showMessage("警告", "请输入有效的、大于零的分钟数。");
+                return;
+            }
+            try {
+                await setDoc(getGoalDocRef(), { dailyGoalMinutes: minutes });
+                showMessage("成功", `每日目标已更新为 ${minutes} 分钟!`);
+            } catch (error) {
+                console.error("Error saving goal:", error);
+                showMessage("错误", "保存目标失败，请检查控制台。");
+            }
+        }
+
+        /** Loads and listens for all practice sessions */
+        function setupSessionsListener() {
+            if (!userId) return;
+
+            // Query only today's sessions (simplification: we rely on client-side date comparison)
+            // A more robust solution would use a `where` clause on the date, but for simplicity, we fetch all and filter/calculate daily total here.
+            const today = new Date();
+            today.setHours(0, 0, 0, 0);
+            const todayTimestamp = today.getTime();
+
+            const q = query(getSessionsCollectionRef(), orderBy("timestamp", "desc"));
+
+            onSnapshot(q, (snapshot) => {
+                let logHTML = '';
+                let newTotalPracticeTodaySeconds = 0;
+
+                snapshot.docs.forEach(doc => {
+                    const data = doc.data();
+                    const date = data.timestamp instanceof Timestamp ? data.timestamp.toDate() : new Date(data.timestamp);
+                    const duration = data.durationSeconds || 0;
+
+                    // Calculate today's total
+                    if (date.getTime() >= todayTimestamp) {
+                        newTotalPracticeTodaySeconds += duration;
+                    }
+
+                    // Log display
+                    const dateStr = date.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' });
+                    const timeStr = date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+                    const durationStr = formatTime(duration);
+
+                    logHTML += `
+                        <div class="p-3 mb-2 bg-white rounded-lg border border-gray-200 flex justify-between items-center">
+                            <div>
+                                <p class="font-semibold text-gray-800">${dateStr} ${timeStr}</p>
+                                <p class="text-sm text-gray-500">时长: ${durationStr}</p>
+                            </div>
+                            <!-- Delete button could be added here -->
+                        </div>
+                    `;
+                });
+
+                if (snapshot.empty) {
+                    sessionLog.innerHTML = '<p class="text-gray-500 p-2">还没有练习记录。开始计时吧！</p>';
+                } else {
+                    sessionLog.innerHTML = logHTML;
+                }
+
+                // Update the daily total and progress UI
+                totalPracticeTodaySeconds = newTotalPracticeTodaySeconds;
+                updateGoalProgressUI();
+
+            }, (error) => {
+                console.error("Error setting up sessions listener:", error);
+                sessionLog.innerHTML = `<p class="text-red-500">加载记录失败: ${error.message}</p>`;
+            });
+        }
+
+        /** Submits the current session to Firestore */
+        async function submitSession(duration) {
+            if (!userId) {
+                showMessage("错误", "用户认证未完成，无法保存记录。");
+                return;
+            }
+            if (duration < 5) {
+                showMessage("提示", "练习时长不足 5 秒，不予记录。");
+                return;
+            }
+            try {
+                await addDoc(getSessionsCollectionRef(), {
+                    timestamp: Timestamp.now(),
+                    durationSeconds: duration,
+                    // Optionally add instrument type, etc., if the app evolves
+                });
+                showMessage("保存成功", `本次练习时长 ${formatTime(duration)} 已保存!`);
+            } catch (error) {
+                console.error("Error saving session:", error);
+                showMessage("错误", "保存练习记录失败，请检查控制台。");
+            }
+        }
+
+        // --- Webcam and Model Setup ---
+
+        /** Initializes and loads the detection model. DOES NOT start the camera stream. */
+        async function initializeDetector() {
+            modelStatus.textContent = '正在加载模型...';
+            try {
+                // --- FIX: Ensure TensorFlow backend is ready before using it ---
+                await tf.ready(); 
+                
+                // 1. Load MoveNet model
+                const model = poseDetection.SupportedModels.MoveNet;
+                const detectorConfig = {
+                    modelType: poseDetection.movenet.modelType.SINGLEPOSE_LIGHTNING,
+                    maxPoses: 1, // Only need to detect one person (the user)
+                    minPoseScore: 0.3 // Lower threshold for simple detection
+                };
+                detector = await poseDetection.createDetector(model, detectorConfig);
+                modelStatus.textContent = '模型加载完毕。';
+                
+                startStopBtn.disabled = false;
+                startStopBtn.textContent = '开始监控';
+                detectionStatusText.textContent = '模型就绪，等待开始';
+
+            } catch (error) {
+                console.error("Model setup failed:", error);
+                showMessage("启动错误", "加载 AI 模型失败。");
+                startStopBtn.textContent = '启动失败';
+                modelStatus.textContent = '初始化失败';
+            }
+        }
+
+        /** Starts the camera stream and sets up video dimensions. */
+        async function startCamera() {
+            try {
+                modelStatus.textContent = '正在启动摄像头...';
+                // 1. Setup Webcam
+                stream = await navigator.mediaDevices.getUserMedia({
+                    'audio': false,
+                    'video': {
+                        facingMode: 'user'
+                    }
+                });
+
+                video.srcObject = stream;
+                await new Promise((resolve) => {
+                    video.onloadedmetadata = () => {
+                        // FIX: Explicitly call play() here to guarantee the video stream starts rendering frames
+                        video.play().catch(e => console.error("Video play failed:", e));
+                        resolve(video);
+                    };
+                });
+
+                // 2. Set canvas and video dimensions
+                const videoRatio = video.videoWidth / video.videoHeight;
+                
+                // Adjust container placeholder height to match video ratio
+                document.querySelector('#monitor-wrapper > div').style.paddingTop = `${(1 / videoRatio) * 100}%`;
+
+                canvas.width = video.videoWidth;
+                canvas.height = video.videoHeight;
+                video.style.width = '100%';
+                video.style.height = '100%';
+
+                modelStatus.textContent = '摄像头启动成功。';
+                return true;
+
+            } catch (error) {
+                console.error("Camera setup failed:", error);
+                
+                // --- FIX: Provide clear error feedback for camera failure ---
+                let errorMessage = "无法访问摄像头。请确保您的设备允许访问摄像头。";
+                if (error.name === "NotAllowedError") {
+                    errorMessage = "权限被拒绝：请检查浏览器设置，确保已授予本应用访问摄像头的权限。";
+                } else if (error.name === "NotFoundError") {
+                    errorMessage = "未找到摄像头设备。";
+                }
+
+                showMessage("启动错误", errorMessage);
+                modelStatus.textContent = '摄像头启动失败';
+                detectionStatusText.textContent = '模型就绪，等待开始'; // Reset card status
+                return false;
+            }
+        }
+        
+        // Detection confidence threshold (Set to 0.3 for permissive detection)
+        const DETECTION_THRESHOLD = 0.3;
+
+        /** The main detection loop running every frame */
+        async function detectionLoop() {
+            if (!isDetecting || !detector || video.paused || video.ended) {
+                // Stop the loop if detection is intentionally off
+                return;
+            }
+
+            let personDetected = false;
+
+            try {
+                // Run detection on the video frame
+                const poses = await detector.estimatePoses(video);
+
+                if (poses && poses.length > 0) {
+                    // Check if the primary person (pose) is detected with sufficient confidence
+                    const firstPose = poses[0];
+                    
+                    // FIX: Use the lower, more permissive threshold for detection and drawing
+                    if (firstPose.score > DETECTION_THRESHOLD) { 
+                        personDetected = true;
+                        drawKeypoints(firstPose.keypoints, DETECTION_THRESHOLD);
+                    } else {
+                        ctx.clearRect(0, 0, canvas.width, canvas.height); // Clear canvas if low score
+                    }
+                } else {
+                    ctx.clearRect(0, 0, canvas.width, canvas.height); // Clear canvas if no poses found
+                }
+            } catch (error) {
+                console.error("Detection error:", error);
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+            }
+
+            // Update UI status and the isPersonVisible flag
+            updateDetectionStatusUI(personDetected);
+
+            // Request the next frame
+            requestAnimationFrame(detectionLoop);
+        }
+
+        /** Draws keypoints and connections on the canvas */
+        function drawKeypoints(keypoints, minScore) {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = '#4F46E5'; // Indigo color
+
+            // Draw keypoints (e.g., nose, eyes, shoulders)
+            keypoints.forEach(keypoint => {
+                if (keypoint.score > minScore) {
+                    ctx.beginPath();
+                    // Scale the circle size relative to the canvas/video size for visibility
+                    const radius = Math.max(5, canvas.width * 0.008); 
+                    ctx.arc(keypoint.x, keypoint.y, radius, 0, 2 * Math.PI);
+                    ctx.fill();
+                }
+            });
+
+            // Optional: Draw connections (skeletal lines)
+            // (Skipped for brevity, as simple point drawing confirms presence)
+        }
+
+        /** Updates the status UI (dot color, text, timer) and sets the visibility flag */
+        function updateDetectionStatusUI(detected) {
+            // FIX: The detection loop only sets the flag. The setInterval handles the time increment.
+            isPersonVisible = detected;
+            
+            if (detected) {
+                detectionStatusDot.classList.remove('bg-red-500', 'animate-pulse');
+                detectionStatusDot.classList.add('bg-green-500');
+                detectionStatusText.textContent = '检测到人，正在计时...';
+                detectionStatusText.classList.remove('text-red-600');
+                detectionStatusText.classList.add('text-green-600');
+            } else {
+                detectionStatusDot.classList.remove('bg-green-500');
+                detectionStatusDot.classList.add('bg-red-500', 'animate-pulse');
+                detectionStatusText.textContent = '未检测到人 (暂停)';
+                detectionStatusText.classList.remove('text-green-600');
+                detectionStatusText.classList.add('text-red-600');
+            }
+             // The timer display update is now handled in setInterval
+        }
+
+        // --- Session Control ---
+
+        async function startSession() {
+            if (isDetecting) return; // Already running
+            
+            // --- Check if AI model is ready ---
+            if (!detector) {
+                showMessage("错误", "AI 模型尚未完全加载。请等待左上角状态显示 '模型加载完毕' 后重试。");
+                return; 
+            }
+
+            // 1. Start Camera - MUST happen before detection loop starts
+            const cameraStarted = await startCamera();
+            if (!cameraStarted) {
+                return; // If camera failed to start, abort session
+            }
+
+            // 2. Start Detection/Timing
+            isSessionRunning = true;
+            isDetecting = true;
+            currentSessionDuration = 0; // Reset for new session
+
+            // FIX: Start the timer update and duration increment every second (reliable)
+            timerInterval = setInterval(() => {
+                if (isPersonVisible && isSessionRunning) {
+                    currentSessionDuration++; // Increment exactly once per second if visible
+                }
+                sessionTimerDisplay.textContent = formatTime(currentSessionDuration);
+            }, 1000);
+
+            // Update buttons
+            startStopBtn.textContent = '结束并保存';
+            startStopBtn.classList.remove('bg-green-500', 'hover:bg-green-600');
+            startStopBtn.classList.add('bg-red-500', 'hover:bg-red-600');
+            resetSessionBtn.disabled = false;
+
+            // Start the main loop
+            detectionLoop();
+            showMessage("监控已启动", "请确保你全身/上半身出现在摄像头中，AI 才能准确计时。");
+        }
+
+        async function stopAndSaveSession() {
+            if (!isDetecting) return; // Not running
+
+            isDetecting = false;
+            isSessionRunning = false;
+            isPersonVisible = false; // Reset flag
+            clearInterval(timerInterval);
+
+            // Reset UI state
+            startStopBtn.textContent = '开始监控';
+            startStopBtn.classList.remove('bg-red-500', 'hover:bg-red-600');
+            startStopBtn.classList.add('bg-green-500', 'hover:bg-green-600');
+            resetSessionBtn.disabled = true;
+
+            // Stop the stream and clear canvas
+            if (stream) {
+                stream.getTracks().forEach(track => track.stop());
+                video.srcObject = null;
+                stream = null;
+            }
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            modelStatus.textContent = '模型和摄像头已关闭。';
+            detectionStatusText.textContent = '模型就绪，等待开始';
+            
+            // Save the time
+            await submitSession(currentSessionDuration);
+            currentSessionDuration = 0; // Clear duration after submission
+            sessionTimerDisplay.textContent = formatTime(0);
+
+            // No re-setup of camera here. Camera will be started on the next 'Start' click.
+        }
+
+        function resetSession() {
+            if (!isDetecting) return;
+
+            // Stop detecting and timing
+            isDetecting = false;
+            isSessionRunning = false;
+            isPersonVisible = false; // Reset flag
+            clearInterval(timerInterval);
+
+            // Stop the stream and clear canvas
+            if (stream) {
+                stream.getTracks().forEach(track => track.stop());
+                video.srcObject = null;
+                stream = null;
+            }
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            modelStatus.textContent = '模型和摄像头已关闭。';
+            detectionStatusText.textContent = '模型就绪，等待开始';
+
+            // Reset duration and UI
+            currentSessionDuration = 0;
+            sessionTimerDisplay.textContent = formatTime(0);
+            startStopBtn.textContent = '开始监控';
+            startStopBtn.classList.remove('bg-red-500', 'hover:bg-red-600');
+            startStopBtn.classList.add('bg-green-500', 'hover:bg-green-600');
+            resetSessionBtn.disabled = true;
+
+            showMessage("会话已重置", "当前会话的计时已被清除，但未保存。");
+            
+            // No re-setup of camera here.
+        }
+
+
+        // --- Event Listeners ---
+
+        startStopBtn.addEventListener('click', () => {
+            if (isDetecting) {
+                // If running, stop and save
+                stopAndSaveSession();
+            } else {
+                // If stopped, start a new session
+                startSession();
+            }
+        });
+
+        resetSessionBtn.addEventListener('click', resetSession);
+
+        setGoalBtn.addEventListener('click', saveGoal);
+
+        // --- Initialization on Auth Ready ---
+
+        window.onAuthReady = (id) => {
+            userId = id;
+            document.getElementById('user-id-display').textContent = `用户 ID: ${userId}`;
+            setupGoalListener();
+            setupSessionsListener();
+            // Load the AI model, but don't start the camera yet.
+            initializeDetector(); 
+        };
+
+        // FIX: The initializeFirebaseAndAuth function is now directly called after it's defined
+        // We moved the call out of the DOMContentLoaded listener and placed it directly after the function definition.
+    </script>
+</body>
+</html>
